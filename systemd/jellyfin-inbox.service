@@ -1,0 +1,19 @@
+[Unit]
+Description=Import finished media into Jellyfin libraries
+After=jellyfin.service
+
+[Service]
+User=jellyfin
+Group=jellyfin
+UMask=0027
+EnvironmentFile=-/etc/default/jellyfin
+EnvironmentFile=-/etc/default/jellyfin-inbox
+ExecStart=/usr/local/bin/jellyfin-inbox
+StandardOutput=journal
+StandardError=journal
+Restart=always
+RestartSec=10
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target

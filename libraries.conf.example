@@ -1,0 +1,20 @@
+# Keep both defaults first. Each folder is one directory under VIDEO.
+# Spaces need no quotes. An inbox folder with the same name overrides lookup.
+Movies  movie
+Shows   show
+
+# Optional Wikidata rules. Uncomment only the categories you want.
+# Use separate folders for dedicated Jellyfin Shows and Movies libraries.
+# Shows:anime        anime
+# Movies:anime       anime_movie
+# Shows:documentary  documentary
+# Movies:documentary documentary_movie
+# Movies:bollywood   Bollywood
+
+# To share one mixed anime library, use this pair instead of the pair above.
+# Shows:anime        anime
+# Movies:anime       anime
+# The same two-folder or shared-folder choice works for documentaries.
+
+# Other plain folders are manual destinations and never enable web lookups.
+# Shows   TV Classics

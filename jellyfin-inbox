@@ -1,0 +1,1333 @@
+#!/usr/bin/env bash
+# Dedicated to the public domain. Anyone may use, modify and distribute
+# this work for any purpose without restriction. Provided without warranty.
+
+# systemd starts this script with no arguments. Only inotify supplies paths.
+# After a second of quiet, process the reported files as one batch:
+#
+#   destination_for   Decide where the file belongs, without touching it.
+#   import_file       Create the new name safely, then remove the old one.
+#   refresh_loop      Run the scan timer independently of slow imports.
+#
+# One bad release should never stop the rest of the queue. Handle failures
+# at the operation that failed instead of enabling "set -e".
+set -uo pipefail
+
+# nullglob makes a search for a missing series return no matches.
+shopt -s nullglob
+
+# ---- Configuration ---------------------------------------------------------
+
+# These two folders work out of the box. A library file replaces the list.
+# Keep the folder order because the first of each type is the default.
+movie_folders=(movie)
+show_folders=(show)
+
+media_user=${MEDIA_USER:-jellyfin}
+media_group=${MEDIA_GROUP:-jellyfin}
+declare -A season_paths=()
+
+# A category rule is optional and belongs to one media type. The watcher
+# can thus recognise anime episodes without sending film titles online.
+declare -A routes=() categories=()
+wikidata_contact=${WIKIDATA_CONTACT:-support@denseanalysis.org}
+next_lookup=0
+lookup_backoff=0
+
+# Bash 5 provides EPOCHREALTIME in seconds with six fractional digits.
+# Keep timestamps in microseconds so rounding cannot shorten the delay.
+readonly refresh_interval=30
+readonly max_retry_delay=900
+
+# Read Jellyfin's local listener once, never its public forwarding port.
+# systemd loads JELLYFIN_CONFIG_DIR from the packaged Jellyfin defaults.
+# The generated XML contains a single decimal value for InternalHttpPort.
+configure_port() {
+    local network=${JELLYFIN_CONFIG_DIR:-/etc/jellyfin}/network.xml
+    port=${JELLYFIN_PORT:-}
+
+    if [[ -z $port && -f $network ]]; then
+        if [[ ! -r $network ]]; then
+            printf 'Cannot read %q. Set JELLYFIN_PORT explicitly.\n' "$network" >&2
+
+            return 1
+        fi
+
+        if matches "$(< "$network")" '<InternalHttpPort>[[:space:]]*([^<[:space:]]+)[[:space:]]*</InternalHttpPort>'; then
+            port=${BASH_REMATCH[1]}
+        fi
+    fi
+
+    # A fresh installation may not have written network.xml yet.
+    port=${port:-8096}
+
+    if [[ ! $port =~ ^[1-9][0-9]{0,4}$ || $port -gt 65535 ]]; then
+        printf 'Invalid Jellyfin HTTP port %q\n' "$port" >&2
+
+        return 1
+    fi
+}
+
+# Each line starts with a Jellyfin type. Bash read puts the rest of the
+# line into folder, so "Shows TV Series" needs no quotes or escaping.
+# This is data, never shell code. Reject a bad file before moving anything.
+read_libraries() {
+    local file=${LIBRARIES_FILE:-/etc/jellyfin-inbox/libraries.conf}
+    local type folder existing rule category
+
+    if [[ -z ${LIBRARIES_FILE:-} && ! -e $file && ! -L $file ]]; then
+        # The standard file is optional. A typo in an explicit path must not
+        # silently send everything to the built-in folders.
+
+        return 0
+    fi
+
+    if [[ ! -f $file || ! -r $file ]]; then
+        printf 'Cannot read library file %q\n' "$file" >&2
+
+        return 1
+    fi
+
+    movie_folders=()
+    show_folders=()
+
+    while read -r type folder || [[ -n $type ]]; do
+        if [[ -z $type || $type == '#'* ]]; then
+            continue
+        fi
+
+        if [[ -z $folder || $folder == .* || $folder == */* || $folder == *[[:cntrl:]]* ]]; then
+            # Only accept one visible path component. The same name selects
+            # the library under INBOX and names the directory under VIDEO.
+            printf 'Invalid library folder %q in %s\n' "$folder" "$file" >&2
+
+            return 1
+        fi
+
+        # Keep the first plain folder as the fallback. A suffix such as
+        # Shows:anime enables lookups for that type only.
+        type=${type,,}
+        rule=''
+
+        case $type in
+            movies|shows) ;;
+            shows:anime|movies:anime|movies:bollywood|shows:documentary|movies:documentary)
+                rule=$type
+                type=${rule%:*}
+
+                if [[ -n ${routes[$rule]:-} ||
+                      ( $type == movies && ${#movie_folders[@]} == 0 ) ||
+                      ( $type == shows && ${#show_folders[@]} == 0 ) ]]; then
+                    printf 'Define %s once, after a plain %s folder.\n' "$rule" "$type" >&2
+
+                    return 1
+                fi
+
+                ;;
+            *)
+                printf 'Invalid library type %q in %s\n' "$type" "$file" >&2
+
+                return 1
+                ;;
+        esac
+
+        for existing in "${movie_folders[@]}" "${show_folders[@]}"; do
+            if [[ $existing != "$folder" ]]; then
+                continue
+            fi
+
+            # A pair of rules for the same category can share a mixed
+            # library. Keep the exact spelling so both paths agree.
+            category=${rule#*:}
+
+            if [[ -n $category && ( ${routes[shows:$category]:-} == "$folder" ||
+                                    ${routes[movies:$category]:-} == "$folder" ) ]]; then
+                folder=$existing
+            else
+                printf 'Duplicate library folder %q in %s\n' "$folder" "$file" >&2
+
+                return 1
+            fi
+        done
+
+        if [[ -n $rule ]]; then
+            routes["$rule"]=$folder
+        fi
+
+        case $type in
+            movies) movie_folders+=("$folder") ;;
+            shows)  show_folders+=("$folder") ;;
+        esac
+    done < "$file" || return 1
+
+    if (( ${#movie_folders[@]} == 0 || ${#show_folders[@]} == 0 )); then
+        printf 'Both plain Movies and Shows folders are required in %s\n' "$file" >&2
+
+        return 1
+    fi
+
+    if (( ${#routes[@]} )) && [[ $wikidata_contact == *[[:cntrl:]\(\)]* ]]; then
+        printf 'Invalid WIKIDATA_CONTACT.\n' >&2
+
+        return 1
+    fi
+}
+
+folder_in() {
+    local requested=$1 folder
+    shift
+
+    for folder in "$@"; do
+        if [[ $folder == "$requested" ]]; then
+            return 0
+        fi
+    done
+
+    return 1
+}
+
+configure() {
+    if (( EUID == 0 )) || [[ $(id -g) == 0 ]]; then
+        # systemd sets both identities. Refuse accidental manual launches as
+        # root or a different account before creating any files or directories.
+        printf 'Refusing to import files as the root user or group.\n' >&2
+
+        return 1
+    fi
+
+    if [[ $(id -un) != "$media_user" || $(id -gn) != "$media_group" ]]; then
+        printf 'Run the service as %s:%s.\n' "$media_user" "$media_group" >&2
+
+        return 1
+    fi
+
+    # Resolve symlinks before comparing roots. Read up to a NUL so that a
+    # trailing newline in a path cannot silently select a different folder.
+    IFS= read -r -d '' inbox < <(realpath -ze -- "${INBOX:-/content/inbox}") || return 1
+    IFS= read -r -d '' video < <(realpath -ze -- "${VIDEO:-/content/video}") || return 1
+
+    if [[ ! -d $inbox || ! -d $video || $inbox == / || $video == / ||
+          $inbox == *[[:cntrl:]]* || $video == *[[:cntrl:]]* ||
+          $inbox -ef $video || $inbox/ == "$video/"* || $video/ == "$inbox/"* ]]; then
+        # Never watch the library itself or import into a subfolder of the inbox.
+        # The trailing slash distinguishes /media from /media-backup.
+        printf 'Choose two existing, non-nested directories.\n' >&2
+
+        return 1
+    fi
+
+    # An import-only service needs no access to Jellyfin's private settings.
+
+    if [[ -n ${JELLYFIN_API_KEY_FILE:-} ]]; then
+        configure_port
+    fi
+}
+
+# ---- Optional Wikidata classification ------------------------------------
+
+# Query the work, never an episode. Restrict candidates to the right media
+# type and, when supplied, require a release or series start in that year.
+# Ask for English and multilingual labels and aliases. All user text goes
+# inside escaped string literals. No directory, release group or path is sent.
+wikidata_query() {
+    local title=$2 year='' kinds anime
+
+    if matches "$title" '^(.+) \(([12][0-9]{3})\)$'; then
+        title=${BASH_REMATCH[1]}
+        year="?item (wdt:P577|wdt:P580) ?date . FILTER(YEAR(?date) = ${BASH_REMATCH[2]})"
+    fi
+
+    title=${title//\\/\\\\}
+    title=${title//\"/\\\"}
+
+    if [[ $1 == shows ]]; then
+        # TV series, miniseries, animation, anime and TV documentaries.
+        kinds='wd:Q5398426 wd:Q1259759 wd:Q117467246 wd:Q581714 wd:Q63952888 wd:Q7603925'
+        anime=Q63952888
+    else
+        # Film, animated film, anime film and documentary film.
+        kinds='wd:Q11424 wd:Q202866 wd:Q20650540 wd:Q93204'
+        anime=Q20650540
+    fi
+
+    # P31 is the work's type, P136 its genre. The Bollywood rule is a
+    # heuristic: country of origin India AND original language Hindi.
+    # LIMIT 2 is enough to reject a title that matches more than one work.
+    printf '%s\n' \
+        'SELECT DISTINCT ?item ?anime ?documentary ?bollywood WHERE {' \
+        "  VALUES ?name { \"$title\"@en \"$title\"@mul }" \
+        "  VALUES ?kind { $kinds }" \
+        '  ?item (rdfs:label|skos:altLabel) ?name ; wdt:P31 ?kind .' \
+        "  $year" \
+        "  BIND(EXISTS { ?item wdt:P31 wd:$anime } ||" \
+        '       EXISTS { ?item wdt:P136 wd:Q1107 } AS ?anime)' \
+        '  BIND(EXISTS { VALUES ?doc { wd:Q93204 wd:Q7603925 wd:Q1760864 }' \
+        '                ?item (wdt:P31|wdt:P136) ?doc } AS ?documentary)' \
+        '  BIND(EXISTS { ?item wdt:P495 wd:Q668 ; wdt:P364 wd:Q1568 } AS ?bollywood)' \
+        '} LIMIT 2'
+}
+
+# On a service error, pause lookups for all titles. During this time the
+# ordinary library rules still work. Retry-After can be seconds or a date.
+pause_lookups() {
+    local status=$1 retry=$2 until_time=0
+
+    if [[ $retry =~ ^[0-9]{1,10}$ ]]; then
+        until_time=$(( EPOCHSECONDS + 10#$retry + 1 ))
+    elif [[ -n $retry ]]; then
+        until_time=$(date --date="$retry" +%s 2>/dev/null) || until_time=0
+    fi
+
+    if (( lookup_backoff == 0 )); then
+        lookup_backoff=10
+    elif (( lookup_backoff < max_retry_delay )); then
+        lookup_backoff=$(( lookup_backoff * 2 ))
+
+        if (( lookup_backoff > max_retry_delay )); then
+            lookup_backoff=$max_retry_delay
+        fi
+    fi
+
+    next_lookup=$(( EPOCHSECONDS + lookup_backoff + 1 ))
+
+    if (( until_time > next_lookup )); then
+        next_lookup=$until_time
+    fi
+
+    printf 'Wikidata %s. Using default libraries for %d seconds.\n' \
+        "$status" "$((next_lookup - EPOCHSECONDS))" >&2
+}
+
+# Run in the watcher shell so the cache and the rate limit survive between
+# files. curl makes exactly one request. It cannot read settings from .curlrc.
+lookup_category() {
+    local key=$1 query=$2 response status delay
+    delay=$(( next_lookup - EPOCHSECONDS ))
+
+    if (( delay > 0 )); then
+        if (( lookup_backoff > 0 )); then
+            return 1
+        fi
+
+        sleep "$delay" || return 1
+    fi
+
+    # The last line holds the HTTP status and optional Retry-After header.
+    # TSV keeps parsing simple. A valid answer has a heading and 0-2 rows.
+
+    if ! response=$(curl --disable --silent --show-error --get \
+        --connect-timeout 4 --max-time 12 --max-filesize 65536 \
+        --user-agent "JellyfinInboxBot/0.1 ($wikidata_contact)" \
+        --header 'Accept: text/tab-separated-values' \
+        --data-urlencode "query=$query" \
+        --write-out '\n%{http_code} %header{retry-after}' \
+        https://query-next.wikidata.org/sparql); then
+        # A missing curl or a transport error must not stop local imports.
+        pause_lookups 'request failed' ''
+
+        return 1
+    fi
+
+    status=${response##*$'\n'}
+    response=${response%$'\n'*}
+    response=${response%$'\n'}
+
+    if [[ $status != '200 '* ]]; then
+        pause_lookups "HTTP ${status%% *}" "${status#* }"
+
+        return 1
+    fi
+
+    # Never accept a path from the network. Only a single item with a
+    # recognised category may select a locally configured folder.
+    local heading=$'?item\t?anime\t?documentary\t?bollywood'
+    local flag=$'\t(true|false)'
+    local row='^<http://www\.wikidata\.org/entity/Q[0-9]+>'"$flag$flag$flag"'$'
+    local type=${key%%/*}
+
+    if [[ $response == "$heading" ]]; then
+        categories["$key"]=other
+    elif [[ $response != "$heading"$'\n'* ]]; then
+        pause_lookups 'invalid response' ''
+
+        return 1
+    elif ! matches "${response#*$'\n'}" "$row"; then
+        printf 'No unique Wikidata match for "%s". Using default library.\n' "$key" >&2
+        categories["$key"]=other
+    elif [[ ${BASH_REMATCH[1]} == true && -n ${routes[$type:anime]:-} ]]; then
+        categories["$key"]=anime
+    elif [[ ${BASH_REMATCH[2]} == true && -n ${routes[$type:documentary]:-} ]]; then
+        categories["$key"]=documentary
+    elif [[ ${BASH_REMATCH[3]} == true && -n ${routes[$type:bollywood]:-} ]]; then
+        categories["$key"]=bollywood
+    else
+        categories["$key"]=other
+    fi
+
+    lookup_backoff=0
+    # Integer timestamps round down. Add four to wait at least three seconds.
+    next_lookup=$(( EPOCHSECONDS + 4 ))
+}
+
+# The caller supplies the ordinary fallback. Each title and its subtitles
+# share a decision, even if they arrive in different inotify bursts.
+choose_library() {
+    local type=$1 title=$2 key="$1/$2"
+    local -n chosen=$3
+
+    if [[ -z ${routes[$type:anime]:-} && -z ${routes[$type:documentary]:-} &&
+          -z ${routes[$type:bollywood]:-} ]]; then
+
+        return 0
+    fi
+
+    if [[ -z ${categories[$key]:-} ]]; then
+        # Bound memory on long-running servers. No disk cache or polling.
+
+        if (( ${#categories[@]} >= 2048 )); then
+            categories=()
+        fi
+
+        if ! lookup_category "$key" "$(wikidata_query "$type" "$title")"; then
+            # Keep later subtitles beside the film even if the service
+            # recovers between their arrivals.
+            categories["$key"]=other
+        fi
+    fi
+
+    chosen=${routes[$type:${categories[$key]}]:-$chosen}
+}
+
+# ---- Jellyfin and the event loop ------------------------------------------
+
+stop_workers() {
+    kill "$monitor" 2>/dev/null
+    wait "$monitor" 2>/dev/null || :
+
+    if [[ -n ${refresh_pid:-} ]]; then
+        exec {refresh_pipe}>&-
+        wait "$refresh_pid" 2>/dev/null || :
+    fi
+}
+
+watch_inbox() {
+    local event path
+    local -a batch
+    local -A queued
+
+    # %e is a comma-separated list of event names. Only the first space
+    # separates it from the path. The NUL at the end keeps each event intact
+    # even when a name contains spaces or newlines.
+    exec {events}< <(
+        exec inotifywait --monitor --quiet --recursive --no-dereference \
+            --event moved_to,close_write,move_self,delete_self,unmount \
+            --format '%e %w%f%0' --no-newline -- "$inbox"
+    )
+    monitor=$!
+    trap stop_workers EXIT
+    trap 'exit 0' INT TERM
+
+    if [[ -n ${JELLYFIN_API_KEY_FILE:-} ]]; then
+        exec {refresh_pipe}> >(refresh_loop)
+        refresh_pid=$!
+    fi
+
+    while IFS= read -r -d '' -u "$events" event; do
+        batch=()
+        queued=()
+
+        # One file can generate both a move and a close. Keep the first
+        # arrival order, but only check each path once after the burst.
+
+        while true; do
+            path=${event#* }
+
+            case ${event%% *} in
+                MOVE_SELF*|DELETE_SELF*|UNMOUNT*)
+                    # The kernel watches the original directory, even if a
+                    # replacement now has the same name. Ask systemd to restart
+                    # only when the inbox itself has gone away.
+
+                    if [[ ${path%/} == "$inbox" ]]; then
+                        printf 'Lost watch on "%s" (%s). Restart required.\n' "$inbox" "${event%% *}" >&2
+
+                        return 1
+                    fi
+
+                    ;;
+                MOVED_TO*ISDIR*)
+                    # A folder rename gives us no events for its existing files.
+                    printf 'Folder moved to "%s". Move its files individually to import them.\n' "$path" >&2
+                    ;;
+                MOVED_TO*|CLOSE_WRITE*)
+                    if [[ -n $path && -z ${queued[$path]+seen} ]]; then
+                        queued["$path"]=1
+                        batch+=("$path")
+                    fi
+
+                    ;;
+            esac
+
+            # Each new event restarts the full quiet period. There is no
+            # batch deadline that could fire while files are still arriving.
+            IFS= read -r -d '' -t 1 -u "$events" event || break
+        done
+
+        if (( ${#batch[@]} )); then
+            import_batch "${batch[@]}"
+        fi
+    done
+
+    # EOF is a monitor failure. Let systemd restart the watcher.
+    printf 'inotifywait stopped.\n' >&2
+
+    return 1
+}
+
+import_batch() {
+    local path
+
+    # All episodes in a season pack can share one library lookup. Start
+    # fresh on the next burst in case a series has been moved or renamed.
+    season_paths=()
+
+    if [[ ! -d $video || -L $video || ! -d $inbox || -L $inbox ]]; then
+        # A mount can disappear during the wait. Never recreate a missing root.
+
+        return 1
+    fi
+
+    for path in "$@"; do
+        if [[ $path != "$inbox/"* || $path == *[[:cntrl:]]* || /${path#"$inbox"/} == */.* ]]; then
+            # Discard hidden paths and control characters before touching disk.
+            continue
+        fi
+
+        if [[ ! -f $path || -L $path ]]; then
+            # A directory move does not report the files inside it.
+            continue
+        fi
+
+        if [[ $path == "$inbox/"*/* ]] && [ "$(realpath -e -- "$path")" != "$path" ]; then
+            # A parent could have become a symlink. Use a case-sensitive
+            # comparison for paths even though media matching ignores case.
+            continue
+        fi
+
+        import_file "$path"
+    done
+}
+
+# Drain notifications until the deadline. Each extra byte joins the pending
+# scan without moving its deadline. EOF means the watcher stopped.
+wait_for_scan() {
+    local deadline remaining timeout
+    deadline=$(( ${EPOCHREALTIME/./} + $1 * 1000000 ))
+
+    while true; do
+        remaining=$(( deadline - ${EPOCHREALTIME/./} ))
+
+        if (( remaining <= 0 )); then
+            return 0
+        fi
+
+        printf -v timeout '%d.%06d' "$((remaining / 1000000))" "$((remaining % 1000000))"
+
+        if IFS= read -r -N 1 -t "$timeout"; then
+            continue
+        elif (( $? <= 128 )); then
+            # A timeout returns a status above 128. Recheck the clock.
+
+            return 1
+        fi
+    done
+}
+
+# The importer writes one byte per successful publication. This Bash reader
+# owns the timer so even a slow lookup or a large copy cannot delay a scan.
+# Sleep indefinitely when idle. On failure keep one pending scan and back off.
+refresh_loop() {
+    local delay retry
+
+    while IFS= read -r -N 1; do
+        delay=$refresh_interval
+        retry=$refresh_interval
+
+        while wait_for_scan "$delay"; do
+            if refresh_jellyfin; then
+                printf 'Requested Jellyfin library scan.\n'
+                break
+            fi
+
+            delay=$retry
+            printf 'Jellyfin refresh failed. Retrying in %d seconds.\n' "$delay" >&2
+            retry=$(( retry * 2 ))
+
+            if (( retry > max_retry_delay )); then
+                retry=$max_retry_delay
+            fi
+        done
+    done
+}
+
+# Optional local HTTP request. The API key stays out of process arguments
+# and logs. Closing this subshell also closes the socket on file descriptor 3.
+refresh_jellyfin() (
+    local key='' status
+
+    if [[ ! -f $JELLYFIN_API_KEY_FILE || ! -r $JELLYFIN_API_KEY_FILE ]]; then
+        return 1
+    fi
+
+    # A valid key may have no trailing newline, in which case read returns
+    # nonzero. Check the actual value before using it in an HTTP header.
+    IFS= read -r key < "$JELLYFIN_API_KEY_FILE"
+
+    if [[ ! $key =~ ^[a-zA-Z0-9_-]+$ ]]; then
+        return 1
+    fi
+
+    exec 3<>"/dev/tcp/127.0.0.1/$port" || return 1
+    printf '%s\r\n' \
+        'POST /Library/Refresh HTTP/1.1' \
+        "Host: 127.0.0.1:$port" \
+        "Authorization: MediaBrowser Token=\"$key\"" \
+        'Content-Length: 0' \
+        'Connection: close' \
+        '' >&3 || return 1
+
+    # Only the status line matters. Do not wait forever for Jellyfin.
+    IFS= read -r -t 5 status <&3 || return 1
+    matches "$status" '^HTTP/1\.[01] 2[0-9]{2} '
+)
+
+# ---- Moving files without overwriting anything ----------------------------
+
+# A rename can deliver MOVED_TO while a downloader still holds the file open.
+# Do this check only for an actual import. /proc is kernel memory. Comparing
+# inodes also catches writers using another hard link. Only read the flags of
+# matching handles so an ordinary reader won't block the import.
+#
+# Linux limits which processes we can inspect. Producers must finish writing
+# before handing off a file, especially when they run under a different user.
+has_open_writer() {
+    local handle field flags
+
+    for handle in /proc/[0-9]*/fd/[0-9]*; do
+        if [[ ! $handle -ef $1 ]]; then
+            continue
+        fi
+
+        # fdinfo lists flags in octal. The low two bits are the access
+        # mode (0 for read-only, 1 for write-only, 2 for read/write).
+        # A process may close the handle between the comparison and read.
+
+        while read -r field flags; do
+            if [[ $field == flags: && $flags =~ ^[0-7]+$ ]]; then
+                if (( 8#$flags & 3 )); then
+                    printf 'Waiting for writer to close "%s".\n' "$1"
+
+                    return 0
+                fi
+
+                break
+            fi
+        done 2>/dev/null < "${handle%/fd/*}/fdinfo/${handle##*/}"
+    done
+
+    return 1
+}
+
+import_file() {
+    local source=$1 destination original
+
+    # Leave unknown names alone. A later rename will generate a new event.
+    destination_for "${source#"$inbox"/}" destination || return
+
+    # A network request may have delayed us. A producer could have moved
+    # the source or replaced a parent with a symlink in the meantime.
+
+    if (( ${#routes[@]} )) && [ "$(realpath -e -- "$source")" != "$source" ]; then
+        return 1
+    fi
+
+    if has_open_writer "$source"; then
+        # CLOSE_WRITE will put the path back in the next batch.
+
+        return
+    fi
+
+    prepare_directory "$destination" || return
+
+    if [[ -e $destination || -L $destination ]]; then
+        # This early check avoids needless copying. Also check dangling symlinks,
+        # which are real directory entries even though the -e test fails.
+        printf 'Keeping "%s", destination exists "%s"\n' "$source" "$destination" >&2
+
+        return
+    fi
+
+    if [[ ! -r $source ]]; then
+        printf 'Cannot read %q\n' "$source" >&2
+
+        return
+    fi
+
+    original=$(file_identity "$source") || return
+
+    if ! publish_file "$source" "$destination" "$original"; then
+        printf 'Could not move "%s" -> "%s"\n' "$source" "$destination" >&2
+
+        return
+    fi
+
+    if [[ -n ${JELLYFIN_API_KEY_FILE:-} ]]; then
+        # Only published files request a scan. Skips and collisions do not.
+        printf . >&"$refresh_pipe"
+    fi
+
+    if [[ ! -f $destination || -L $destination || ! -O $destination || ! -G $destination ||
+          $(file_identity "$source") != "$original" ]]; then
+        # The new name now exists. Only remove the original if it is still the
+        # same file we started with. On any doubt, keep both copies.
+        printf 'File changed during import, check "%s" and "%s"\n' "$source" "$destination" >&2
+
+        return
+    fi
+
+    if rm -- "$source"; then
+        # systemd timestamps each line. Keep both absolute paths together and
+        # only report a completed move after the inbox name has been removed.
+        printf 'Moved "%s" -> "%s"\n' "$source" "$destination"
+    else
+        printf 'Created "%s" but could not remove "%s"\n' "$destination" "$source" >&2
+    fi
+}
+
+# Check every directory between VIDEO and the destination in order. A
+# symlink anywhere along the way could redirect an import outside VIDEO.
+prepare_directory() {
+    local directory=$video remaining=${1#"$video"/}
+
+    # Stop at the last component, which is the filename.
+
+    while [[ $remaining == */* ]]; do
+        directory+=/${remaining%%/*}
+        remaining=${remaining#*/}
+
+        if [[ -L $directory ]]; then
+            printf 'Skipping symlink %q\n' "$directory" >&2
+
+            return 1
+        fi
+
+        if [[ ! -d $directory ]]; then
+            mkdir -- "$directory" || return 1
+
+            if [[ ! -G $directory ]]; then
+                # A setgid parent can supply a different group at creation.
+                chgrp -- "$media_group" "$directory" || return 1
+            fi
+        fi
+    done
+}
+
+# Record the device, inode, ownership, size and modification time. The producer
+# could change the file or reuse its name while a large copy is in progress.
+# Creating a hard link changes the link count and ctime, so omit those.
+file_identity() {
+    if [[ ! -f $1 || -L $1 ]]; then
+        return 1
+    fi
+
+    stat -c '%d:%i:%u:%g:%s:%y' -- "$1"
+}
+
+# A hard link shares ownership with the original. Only take the cheap
+# path when the owner (-O) and group (-G) already match the service.
+# Never chown a torrent client's file or its other hard links.
+publish_file() {
+    local source=$1 destination=$2 original=$3
+
+    if [[ -O $source && -G $source ]] && ln -T -- "$source" "$destination" 2>/dev/null; then
+        return 0
+    fi
+
+    if [[ -e $destination || -L $destination ]]; then
+        return 1
+    fi
+
+    copy_then_link "$source" "$destination" "$original"
+}
+
+# Cross-device moves and ownership changes need a private copy. Put it
+# beside the destination so Jellyfin never sees a half-written video. This runs
+# in a subshell so the cleanup trap only lives for the duration of the copy.
+copy_then_link() (
+    local source=$1 destination=$2 original=$3 temporary
+
+    temporary=$(mktemp -- "${destination%/*}/.jellyfin-inbox.XXXXXXXXXX") || return 1
+    trap 'rm -f -- "$temporary"' EXIT
+    # Ask for a copy-on-write clone where supported to avoid copying data.
+    cp --reflink=auto --preserve=timestamps -- "$source" "$temporary" || return 1
+
+    if [[ ! -G $temporary ]]; then
+        chgrp -- "$media_group" "$temporary" || return 1
+    fi
+
+    if [[ ! -O $temporary || ! -G $temporary ]]; then
+        return 1
+    fi
+
+    chmod 0640 -- "$temporary" || return 1
+
+    # A long copy gives the producer time to reopen the file. If it did,
+    # discard the private copy and let CLOSE_WRITE start a fresh import.
+
+    if has_open_writer "$source"; then
+        return 1
+    fi
+
+    if [[ $(file_identity "$source") != "$original" ]]; then
+        printf 'Source changed during copy %q\n' "$source" >&2
+
+        return 1
+    fi
+
+    # Both paths use ln -T without force. If a concurrent writer wins the
+    # name, the kernel refuses our link and the inbox file stays intact.
+    ln -T -- "$temporary" "$destination"
+)
+
+# ---- Choosing a library and a season --------------------------------------
+
+# ISO 639-1 and 639-2 codes, including both spellings such as fra and fre.
+# Keep the list here so a bare installation needs no language database.
+# In "Lantern.Fox.srt", keep "Fox" in the title even though it has
+# three letters like a language code.
+is_language_code() {
+    case ${1,,} in
+        aa|ab|ae|af|ak|am|an|ar|as|av|ay|az|ba|be|bg|bh|bi|bm|bn|bo|br|bs|\
+        ca|ce|ch|co|cr|cs|cu|cv|cy|da|de|dv|dz|ee|el|en|eo|es|et|eu|fa|ff|\
+        fi|fj|fo|fr|fy|ga|gd|gl|gn|gu|gv|ha|he|hi|ho|hr|ht|hu|hy|hz|ia|id|\
+        ie|ig|ii|ik|io|is|it|iu|ja|jv|ka|kg|ki|kj|kk|kl|km|kn|ko|kr|ks|ku|\
+        kv|kw|ky|la|lb|lg|li|ln|lo|lt|lu|lv|mg|mh|mi|mk|ml|mn|mr|ms|mt|my|\
+        na|nb|nd|ne|ng|nl|nn|no|nr|nv|ny|oc|oj|om|or|os|pa|pi|pl|ps|pt|qu|\
+        rm|rn|ro|ru|rw|sa|sc|sd|se|sg|si|sk|sl|sm|sn|so|sq|sr|ss|st|su|sv|\
+        sw|ta|te|tg|th|ti|tk|tl|tn|to|tr|ts|tt|tw|ty|ug|uk|ur|uz|ve|vi|vo|\
+        wa|wo|xh|yi|yo|za|zh|zu|\
+        aar|abk|ace|ach|ada|ady|afa|afh|afr|ain|aka|akk|alb|ale|alg|alt|amh|\
+        ang|anp|apa|ara|arc|arg|arm|arn|arp|art|arw|asm|ast|ath|aus|ava|ave|\
+        awa|aym|aze|bad|bai|bak|bal|bam|ban|baq|bas|bat|bej|bel|bem|ben|ber|\
+        bho|bih|bik|bin|bis|bla|bnt|bod|bos|bra|bre|btk|bua|bug|bul|bur|byn|\
+        cad|cai|car|cat|cau|ceb|cel|ces|cha|chb|che|chg|chi|chk|chm|chn|cho|\
+        chp|chr|chu|chv|chy|cmc|cnr|cop|cor|cos|cpe|cpf|cpp|cre|crh|crp|csb|\
+        cus|cym|cze|dak|dan|dar|day|del|den|deu|dgr|din|div|doi|dra|dsb|dua|\
+        dum|dut|dyu|dzo|efi|egy|eka|ell|elx|eng|enm|epo|est|eus|ewe|ewo|fan|\
+        fao|fas|fat|fij|fil|fin|fiu|fon|fra|fre|frm|fro|frr|frs|fry|ful|fur|\
+        gaa|gay|gba|gem|geo|ger|gez|gil|gla|gle|glg|glv|gmh|goh|gon|gor|got|\
+        grb|grc|gre|grn|gsw|guj|gwi|hai|hat|hau|haw|heb|her|hil|him|hin|hit|\
+        hmn|hmo|hrv|hsb|hun|hup|hye|iba|ibo|ice|ido|iii|ijo|iku|ile|ilo|ina|\
+        inc|ind|ine|inh|ipk|ira|iro|isl|ita|jav|jbo|jpn|jpr|jrb|kaa|kab|kac|\
+        kal|kam|kan|kar|kas|kat|kau|kaw|kaz|kbd|kha|khi|khm|kho|kik|kin|kir|\
+        kmb|kok|kom|kon|kor|kos|kpe|krc|krl|kro|kru|kua|kum|kur|kut|lad|lah|\
+        lam|lao|lat|lav|lez|lim|lin|lit|lol|loz|ltz|lua|lub|lug|lui|lun|luo|\
+        lus|mac|mad|mag|mah|mai|mak|mal|man|mao|map|mar|mas|may|mdf|mdr|men|\
+        mga|mic|min|mis|mkd|mkh|mlg|mlt|mnc|mni|mno|moh|mon|mos|mri|msa|mul|\
+        mun|mus|mwl|mwr|mya|myn|myv|nah|nai|nap|nau|nav|nbl|nde|ndo|nds|nep|\
+        new|nia|nic|niu|nld|nno|nob|nog|non|nor|nqo|nso|nub|nwc|nya|nym|nyn|\
+        nyo|nzi|oci|oji|ori|orm|osa|oss|ota|oto|paa|pag|pal|pam|pan|pap|pau|\
+        peo|per|phi|phn|pli|pol|pon|por|pra|pro|pus|que|raj|rap|rar|roa|roh|\
+        rom|ron|rum|run|rup|rus|sad|sag|sah|sai|sal|sam|san|sas|sat|scn|sco|\
+        sel|sem|sga|sgn|shn|sid|sin|sio|sit|sla|slk|slo|slv|sma|sme|smi|smj|\
+        smn|smo|sms|sna|snd|snk|sog|som|son|sot|spa|sqi|srd|srn|srp|srr|ssa|\
+        ssw|suk|sun|sus|sux|swa|swe|syc|syr|tah|tai|tam|tat|tel|tem|ter|tet|\
+        tgk|tgl|tha|tib|tig|tir|tiv|tkl|tlh|tli|tmh|tog|ton|tpi|tsi|tsn|tso|\
+        tuk|tum|tup|tur|tut|tvl|twi|tyv|udm|uga|uig|ukr|umb|und|urd|uzb|vai|\
+        ven|vie|vol|vot|wak|wal|war|was|wel|wen|wln|wol|xal|xho|yao|yap|yid|\
+        yor|ypk|zap|zbl|zen|zgh|zha|zho|znd|zul|zun|zxx|zza)
+            return 0
+            ;;
+    esac
+
+    return 1
+}
+
+# Turn a path relative to INBOX into an absolute library filename.
+# A "stem" is the filename without its extension or subtitle tags.
+# Pass the result by reference so the season cache stays in this shell.
+destination_for() {
+    local -n result=$2
+    local relative=$1 library='' parent='' season=''
+    local stem=${1##*/} extension=${1##*.}
+
+    if [[ $relative == *[[:cntrl:]]* || $stem != *.* ]]; then
+        # Reject control characters before command substitution can
+        # silently discard trailing newlines.
+
+        return 1
+    fi
+
+    stem=${stem%.*}
+    extension=.${extension,,}
+
+    case $extension in
+        .mkv|.mp4|.avi|.mov|.m4v|.webm|.mpg|.mpeg|.ts|.m2ts|.ogm|.rmvb|.wmv|.flv)
+            # The video extension needs no further work.
+            ;;
+        .srt|.ass|.ssa|.vtt|.sub|.idx)
+            # Save tags such as ".en.forced" with the extension. The video
+            # and its subtitles then go through exactly the same naming rules.
+            # A flag can appear on either side of the language code.
+            local language=''
+
+            while matches "$stem" '\.([a-z]+)([-_][a-z]{2})?$'; do
+                case ${BASH_REMATCH[1]} in
+                    forced|foreign|sdh|default|cc|hi) ;;
+                    *)
+                        if [[ -z $language ]] && is_language_code "${BASH_REMATCH[1]}"; then
+                            language=${BASH_REMATCH[1]}
+                        else
+                            break
+                        fi
+
+                        ;;
+                esac
+
+                extension=${BASH_REMATCH[0]}$extension
+                stem=${stem%"${BASH_REMATCH[0]}"}
+            done
+
+            ;;
+        *) return 1 ;;
+    esac
+
+    if matches "$stem" '(^|[._ -])(sample|trailer|opening|ending)([._ -]|$)'; then
+        # Leave extras and unrelated files for manual review.
+
+        return 1
+    fi
+
+    if [[ $relative == */* ]]; then
+        # Only the first inbox folder can select a library. Use the spelling
+        # from the file for the output even if the incoming case differs.
+        local folder
+
+        for folder in "${movie_folders[@]}" "${show_folders[@]}"; do
+            if [[ ${relative%%/*} == "$folder" ]]; then
+                library=$folder
+                relative=${relative#*/}
+                break
+            fi
+        done
+    fi
+
+    if [[ $relative == */* ]]; then
+        # Read the parent names from the event path, without opening any folder.
+        # Both "Mosskettle/Season 2/08.mkv" and "Mosskettle.S02.1080p/08.mkv"
+        # supply the same series and season. An explicit SxxExx takes priority.
+        relative=${relative%/*}
+        parent=${relative##*/}
+
+        if [[ $parent == Specials ]]; then
+            season=0
+            parent=''
+        elif matches "$parent" '^((.+)[._ -]+)?(season[._ -]*|s)([0-9]{1,3})([._ -].*)?$'; then
+            parent=${BASH_REMATCH[2]}
+            season=${BASH_REMATCH[4]}
+        fi
+
+        if [[ -z $parent && $relative == */* ]]; then
+            # With a standalone "Season 2" folder, the next level up gives
+            # the title. Never treat the configured library name as a series.
+            relative=${relative%/*}
+            parent=${relative##*/}
+        fi
+    fi
+
+    media_path "$stem" "$library" "$parent" "$season" "$2" || return 1
+    result+=$extension
+}
+
+# Build the path without the extension. Try explicit episode codes before
+# guessing from numbers. A filename that looks like a movie gets its own
+# rules in movie_path. A name we cannot interpret stays in the inbox.
+media_path() {
+    local stem=$1 library=$2 parent=$3 season=$4
+    local -n output=$5
+    local series='' episode='' last_episode='' episode_title=''
+
+    if matches "$stem" '^((.+)[ ._-]+)?s([0-9]{1,3})[ ._-]*e([0-9]{1,4})(-?e([0-9]{1,4}))?([ ._-].*)?$'; then
+        # "Brindle.Quay.S01E07.Lantern.Fox" and "S01E07-E08".
+        # The optional series and episode range each have an outer group for
+        # the separators. Groups 2, 3, 4, 6 and 7 hold the values we want.
+        series=${BASH_REMATCH[2]}
+        season=${BASH_REMATCH[3]}
+        episode=${BASH_REMATCH[4]}
+        last_episode=${BASH_REMATCH[6]}
+        episode_title=${BASH_REMATCH[7]}
+    elif matches "$stem" '^((.+)[ ._-]+)?([0-9]{1,2})x([0-9]{1,3})([ ._-].*)?$' ||
+         matches "$stem" '^((.+)[ ._-]+)?season[ ._-]*([0-9]{1,2})[ ._-]+episode[ ._-]*([0-9]{1,4})([ ._-].*)?$'; then
+        # "Brindle Quay 1x07" and "Brindle Quay Season 1 Episode 7".
+        series=${BASH_REMATCH[2]}
+        season=${BASH_REMATCH[3]}
+        episode=${BASH_REMATCH[4]}
+        episode_title=${BASH_REMATCH[5]}
+    elif matches "$stem" '^\[[^]]+\][ _]*(.+)[ _]+-[ _]+([0-9]{1,3})(v[0-9]+)?([ _.(\[].*)?$'; then
+        # A fansub release can carry the season in the series name, as in
+        # "[Group] Mosskettle S2 - 05 (1080p)". Prefer a user-supplied series
+        # folder over the release group's translation. Keep the short filename.
+        series=${BASH_REMATCH[1]}
+        episode=${BASH_REMATCH[2]}
+
+        if matches "$series" '^(.+)[._ ]s([0-9]{1,2})$'; then
+            series=${BASH_REMATCH[1]}
+            season=${BASH_REMATCH[2]}
+        fi
+
+        if [[ -z $parent || $parent == *'['* ]]; then
+            parent=$series
+        fi
+
+        series=''
+    elif [[ -n $season ]] && matches "$stem" '^(.+)[ ._-]+e(pisode)?[ ._-]*([0-9]{1,4})([ ._-].*)?$'; then
+        # A season folder supplies the season for "Vellwick.E03.Fog.Bells".
+        series=${BASH_REMATCH[1]}
+        episode=${BASH_REMATCH[3]}
+        episode_title=${BASH_REMATCH[4]}
+    elif [[ -n $parent ]] && { folder_in "$library" "${show_folders[@]}" || [[ -n $season ]]; }; then
+        if matches "$stem" '^(episode[ ._-]*|e)?([0-9]{1,3})([ ._-].*)?$'; then
+            # "08", "E08", "Episode 08" or "08 - Episode Title".
+            # A number alone only means an episode inside a known series folder.
+            episode=${BASH_REMATCH[2]}
+            episode_title=${BASH_REMATCH[3]}
+        elif matches "$stem" '[._ ]([0-9]{1,3})[._ ]*-[._ ]' ||
+             matches "$stem" '[ ._-]e?([0-9]{1,3})(v[0-9]+)?([ _.-]*[\[(].*)?$' ||
+             matches "$stem" '\[([0-9]{1,3})\](\[.*)?$' ||
+             matches "$stem" '[._-]e([0-9]{1,3})[._ -]'; then
+            # Older releases put the number before a dash, at the end of the
+            # title, in brackets, or between underscores as in "BQ_e03_...".
+            episode=${BASH_REMATCH[1]}
+        fi
+    fi
+
+    if [[ -z $episode && -z $season ]]; then
+        # Keep the network cooldown and cached answers in this shell.
+        movie_path "$stem" "$library" "$parent" "$5"
+
+        return
+    fi
+
+    if [[ -n $library ]] && ! folder_in "$library" "${show_folders[@]}"; then
+        # Do not silently send episodes from a film inbox to the shows library.
+
+        return 1
+    fi
+
+    # Preserve the year in "Vellwick (2014)/Season 01/Vellwick - S01E02".
+    local title
+    title=$(clean_title "${series:-$parent}") || return 1
+
+    if matches "$parent" '^(.+) \([12][0-9]{3}\)$' && [[ ${BASH_REMATCH[1]} == "$title" ]]; then
+        title=$(clean_title "$parent") || return 1
+    fi
+
+    if matches "$stem" '[._ ]ova[._ ]+[0-9]+$'; then
+        # An OVA is an anime special. Season 00 also accepts named specials
+        # without a number. Never invent an episode number for those files.
+        season=0
+    fi
+
+    if [[ -z $episode && ( ! $season =~ ^0+$ || -z $parent ) ]]; then
+        return 1
+    fi
+
+    season=${season:-1}
+    # Force decimal so that Bash reads 08 and 09 correctly.
+    printf -v season '%02d' "$((10#$season))"
+    # Include the library hint in the key so two same-named shows in
+    # different libraries cannot share a cached destination.
+    local key="$library/$title/$season"
+
+    if [[ -z ${season_paths[$key]+known} ]]; then
+        if season_directory "$library" "$title" "$season" "$5"; then
+            season_paths["$key"]=$output
+        else
+            season_paths["$key"]=''
+        fi
+    fi
+
+    if [[ -z ${season_paths[$key]} ]]; then
+        # An empty result means there was no safe, unambiguous destination.
+
+        return 1
+    fi
+
+    output=${season_paths[$key]}
+
+    if [[ -z $episode ]]; then
+        episode_title=$(clean_title "$stem") || return 1
+        output+=/$episode_title
+
+        return
+    fi
+
+    if (( ${#episode} == 1 )); then
+        # Pad 7 to 07 but keep the width of a long series such as S01E007.
+        episode=0$episode
+    fi
+
+    if [[ -n $last_episode ]]; then
+        printf -v episode '%s-E%0*d' "$episode" "${#episode}" "$((10#$last_episode))"
+    fi
+
+    episode="S${season}E$episode"
+
+    if [[ -n $series ]]; then
+        # Keep "Brindle Quay - S01E07" for named releases. A short name such
+        # as "S01E03 - Fog Bells" stays short, as do numbered anime episodes.
+        title=${title% ([12][0-9][0-9][0-9])}
+        episode="$title - $episode"
+    fi
+
+    if [[ -n $episode_title ]] && episode_title=$(clean_title "$episode_title"); then
+        episode+=" - $episode_title"
+    fi
+
+    output+=/$episode
+}
+
+# Movies usually sit directly in the library. Keep a matching film folder
+# if supplied, or create one for each film when MOVIE_FOLDERS is enabled.
+movie_path() {
+    local stem=$1 library=$2 folder=$3 title
+
+    # Shared category folders accept both films and episodes.
+
+    if [[ -n $library ]] && ! folder_in "$library" "${movie_folders[@]}"; then
+        return 1
+    fi
+
+    if matches "$stem" '(^|[._ -])(s[0-9]+|season[._ ]*[0-9]+)(e|[._ -]|$)'; then
+        # A season pack with no episode number is too ambiguous to import.
+
+        return 1
+    fi
+
+    title=$(clean_title "$stem") || return 1
+
+    if [[ -n $folder ]]; then
+        folder=$(clean_title "$folder") || return 1
+    fi
+
+    if matches "$folder" '^(.+) \([12][0-9]{3}\)$' && [[ ${BASH_REMATCH[1]} == "$title" ]]; then
+        # "Mothwharf (1997)/Mothwharf.mp4" gets its year from the parent folder.
+        title=$folder
+    fi
+
+    if [[ -z $library ]]; then
+        if (( ${#routes[@]} == 0 )) && ! matches "$title" '\([12][0-9]{3}\)$' &&
+            ! matches "$stem" "$release_tag"; then
+            # Keep the conservative offline rule. With categorisation enabled
+            # a clean, yearless title can also be a film candidate.
+
+            return 1
+        fi
+
+        library=${movie_folders[0]}
+        choose_library movies "$title" library
+    fi
+
+    local directory=$video/$library
+
+    if [[ ${MOVIE_FOLDERS:-0} == 1 || $folder == "$title" || -d $directory/$title ]]; then
+        directory+=/$title
+    fi
+
+    if matches "$stem" '\([12][0-9]{3}\) (\((unrated|extended( remastered)?|directors cut|final cut|remastered)\))$'; then
+        # Keep intentional edition labels, e.g. "Mothwharf (1997) (Unrated)".
+        title+=" ${BASH_REMATCH[1]}"
+    fi
+
+    printf -v "$4" '%s/%s' "$directory" "$title"
+}
+
+# A loose episode can belong to an existing series in any Shows library.
+# A dated release can join an undated series, but never a different year.
+# Check all libraries for an exact match before using that fallback.
+season_directory() {
+    local series=$2 season=$3
+    local bare=${series% ([12][0-9][0-9][0-9])}
+    local library base candidate directory
+    local -a existing=() undated=()
+
+    for library in "${show_folders[@]}"; do
+        if [[ -n $1 && $library != "$1" ]]; then
+            # An explicit inbox folder limits the search to that one library.
+            continue
+        fi
+
+        base=$video/$library/$series
+
+        if [[ -d $base ]]; then
+            existing+=("$base")
+        fi
+
+        if [[ $series == "$bare" ]]; then
+            # "Vellwick" can match "Vellwick (2014)". Multiple matches are
+            # ambiguous until the user supplies a year or a library.
+
+            for candidate in "$base ("[12][0-9][0-9][0-9]")"; do
+                if [[ -d $candidate ]]; then
+                    existing+=("$candidate")
+                fi
+            done
+        elif [[ -d $video/$library/$bare ]]; then
+            undated+=("$video/$library/$bare")
+        fi
+    done
+
+    if (( ${#existing[@]} == 0 )); then
+        existing=("${undated[@]}")
+    fi
+
+    if (( ${#existing[@]} > 1 )); then
+        printf 'Ambiguous series %q, please specify the library and year.\n' "$series" >&2
+
+        return 1
+    elif (( ${#existing[@]} == 1 )); then
+        directory=${existing[0]}
+    else
+        library=${1:-${show_folders[0]}}
+
+        if [[ -z $1 ]]; then
+            choose_library shows "$series" library
+        fi
+
+        directory=$video/$library/$series
+    fi
+
+    # Prefer existing folders in this order. New specials use Season 00.
+
+    if [[ -d "$directory/Season $season" ]]; then
+        printf -v "$4" '%s/Season %s' "$directory" "$season"
+    elif [[ -d "$directory/Season $((10#$season))" ]]; then
+        printf -v "$4" '%s/Season %d' "$directory" "$((10#$season))"
+    elif [[ $season == 00 && -d $directory/Specials ]]; then
+        printf -v "$4" '%s/Specials' "$directory"
+    else
+        printf -v "$4" '%s/Season %s' "$directory" "$season"
+    fi
+}
+
+# ---- Cleaning release names -----------------------------------------------
+
+# Passing the pattern as an argument lets us quote spaces and punctuation
+# without escaping them for both Bash and the regular expression engine.
+# Bash stores the matched groups in BASH_REMATCH until the next match.
+matches() {
+    [[ $1 =~ $2 ]]
+}
+
+# Everything after the first technical tag is release metadata. Require a
+# separator before it and a word boundary after it. The same rule helps us
+# recognize loose films without a year, e.g. "Mothwharf.1080p.BluRay.mkv".
+release_tag='[ ._([-]+('
+release_tag+='(480|576|720|1080|1440|2160|4320)[ip]|[48]k|uhd'
+release_tag+='|blu[ ._-]?ray|bd(rip|remux)|br(rip|remux)|dvd(rip)?|web[ ._-]?(dl|rip)|hdtv|remux'
+release_tag+='|[xh][ .]?26[45]|hevc|av1|hdr10|10bit|repack|crf|aac[0-9]?|ddp[0-9]?|amzn|nf'
+release_tag+=')([] ._)-]|$)'
+
+# Print a title without the extension, or fail if stripping tags left no name.
+# Map.To.The.Moonmill.1994.2160p.BluRay -> Map to the Moonmill (1994)
+clean_title() {
+    local text=$1 year='' title='' word
+
+    # Remove leading [Group] labels and website prefixes before looking for
+    # a year. A number in the group name does not belong to the film.
+
+    while matches "$text" '^([ ._-]*\[[^]]+\]|www\.[^ ]+ +-)[ ._-]*(.*)$'; do
+        text=${BASH_REMATCH[2]}
+    done
+
+    if matches "$text" '^(.+)[ ._(-]+\[?((19|20)[0-9]{2})([] ._)-]|$)'; then
+        # Use the last separate year so "2047.Cloud.Orchard.1998" keeps 2047.
+        text=${BASH_REMATCH[1]}
+        year=" (${BASH_REMATCH[2]})"
+    fi
+
+    if matches "$text" "$release_tag"; then
+        text=${text%%"${BASH_REMATCH[0]}"*}
+    fi
+
+    # Drop trailing [checksum] labels and characters reserved by Jellyfin.
+
+    while matches "$text" '\[[^]]+\][ ._-]*$'; do
+        text=${text%"${BASH_REMATCH[0]}"}
+    done
+
+    while matches "$text" '[<>:"\\|?*]'; do
+        text=${text//"${BASH_REMATCH[0]}"/ }
+    done
+
+    # Trim punctuation at the ends, leaving hyphens inside titles alone.
+    text=${text//_/ }
+
+    if matches "$text" '^[ .-]+'; then
+        text=${text#"${BASH_REMATCH[0]}"}
+    fi
+
+    if matches "$text" '[ .-]+$'; then
+        text=${text%"${BASH_REMATCH[0]}"}
+    fi
+
+    # Read one word at a time. Dots separate words except in acronyms such
+    # as Q.V.B. Leave the capitalization of hand-written names alone.
+
+    while [[ -n $text ]]; do
+        if matches "$text" '^(([[:alpha:]]\.)+[[:alpha:]])([. ]+|$)(.*)$'; then
+            word=${BASH_REMATCH[1]}.
+            text=${BASH_REMATCH[4]}
+        elif matches "$text" '^([^. ]+)[. ]*(.*)$'; then
+            word=${BASH_REMATCH[1]}
+            text=${BASH_REMATCH[2]}
+        else
+            return 1
+        fi
+
+        if [[ $1 == *[._]* && -n $title && -n $text && ! $title =~ ^[0-9]+$ ]]; then
+            # Only lowercase connecting words in the middle of a release name.
+            case $word in
+                a|an|and|as|at|but|by|for|from|in|of|on|or|the|to|with)
+                    word=${word,,}
+                    ;;
+            esac
+        fi
+
+        if [[ -n $title ]]; then
+            title+=' '
+        fi
+
+        title+=$word
+    done
+
+    if [[ -z $title ]]; then
+        return 1
+    fi
+
+    printf '%s%s' "$title" "$year"
+}
+
+# ---- Service entry point ---------------------------------------------------
+
+if (( $# )); then
+    printf 'This watcher takes no arguments.\n' >&2
+    exit 2
+fi
+
+# Compare the configured Linux paths with their exact case first. Media
+# names and extensions can then be matched without regard to case.
+configure || exit 1
+shopt -s nocasematch
+read_libraries || exit 1
+watch_inbox
