@@ -102,6 +102,11 @@ disappears, systemd restarts the watcher.
 
 ## Optional Jellyfin refresh
 
+The watcher sends `POST /Library/Refresh` to scan all Jellyfin libraries for
+new and updated files. It does not force metadata replacement. The journal
+message `Requested Jellyfin library scan.` means Jellyfin accepted the request.
+Check **Scan Media Library** in Jellyfin’s scheduled tasks for completion.
+
 Set `JELLYFIN_API_KEY_FILE` to a private file containing the API key. The first
 successful import starts a **30-second timer**. Further imports share that
 scan without delaying it, even during slow lookups. Later imports start the
